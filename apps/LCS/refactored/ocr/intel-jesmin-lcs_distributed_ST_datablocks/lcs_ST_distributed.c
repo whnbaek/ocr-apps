@@ -596,6 +596,8 @@ ocrGuid_t mainEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[] )
     {
         lcs_score[N + j] = j;
     }
+	// A block is handed on only after its creator released it.
+	ocrDbRelease(score_guid);
 
 	// One tile per base case, so a leaf's string reads are a whole tile.
 	// Each is created and filled by its own task and named by its event.

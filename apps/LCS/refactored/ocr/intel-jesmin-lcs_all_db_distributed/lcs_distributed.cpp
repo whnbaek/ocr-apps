@@ -891,6 +891,11 @@ extern "C" ocrGuid_t mainEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv
 
     assert(lcs_score != NULL);
 
+    // A block is handed on only after its creator released it.
+    ocrDbRelease(S_guid);
+    ocrDbRelease(T_guid);
+    ocrDbRelease(score_guid);
+
     // Initialize the data
     //ocrPrintf("%d HERE\n", );
 
