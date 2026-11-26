@@ -207,9 +207,9 @@ static ocrHint_t * quadHint(ocrHint_t * h, long N, long base, long xi, long xj)
 #endif
 }
 
-/* A labeled range spreads its homes over the index, so a tile's own index
- * names the node its block was born on; the task that fills it belongs
- * there. */
+/* The fill tasks are spread by tile index; a tile is born where its fill
+ * task runs, since that task creates it, and a runtime that homes labeled
+ * members by index homes the tile's event on the same rank. */
 static ocrHint_t * tileHint(ocrHint_t * h, long index)
 {
 #ifdef OCR_APP_OPTIMIZED_PLACEMENT
@@ -437,6 +437,7 @@ ocrGuid_t shutDownEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[]) {
 
 typedef struct {
       long len, base, tile;
+	  ocrGuid_t evt;
 } LCS_fill_params;
 
 typedef struct {
@@ -444,14 +445,38 @@ typedef struct {
 	  ocrGuid_t s_labels, t_labels;
 } LCS_init_params;
 
-/* Each string tile is written by its own task through an RW dependence.  The
+/* A tile's event, created exactly once.  A reserved name is not an object: a
+ * dependence may only be added to, and a tile only handed to, an event that
+ * exists, so its creator is a task that precedes the tile's producer and
+ * every task that registers a reader on it. */
+static ocrGuid_t createTileEvent(ocrGuid_t range, u64 idx)
+{
+	ocrGuid_t g;
+	ocrGuidFromIndex(&g, range, idx);
+	u8 rc = ocrEventCreate(&g, OCR_EVENT_STICKY_T,
+			       GUID_PROP_IS_LABELED | EVT_PROP_TAKES_ARG);
+	if(rc != 0)
+	{
+		ocrPrintf("tile event %lu could not be created: %u\n",
+			  (unsigned long)idx, (unsigned)rc);
+		ocrAbort(rc);
+	}
+	return g;
+}
+
+/* Each string tile is created and filled by its own task, which releases it
+ * and only then hands it to its readers through the tile's event.  The
  * content is a pure function of (tile index, position), so every tier and
  * every node count builds the same instance without a shared generator
  * state; tile 0 carries the kernel's leading boundary sentinel. */
 ocrGuid_t fillStringEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[]) {
     LCS_fill_params* p = (LCS_fill_params *)paramv;
-	int *X = depv[0].ptr;
+	ocrGuid_t tile;
+	int *X;
 	long len = p->len;
+
+	ocrDbCreate(&tile, (void**) &X, sizeof(int) * p->len, DB_PROP_NONE,
+		    NULL_HINT, NO_ALLOC);
 
 	if(len == p->base + 1)
 	{
@@ -464,6 +489,9 @@ ocrGuid_t fillStringEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[]) {
 	{
 		X[l] = lcsChar((u64)p->tile, (u64)l);
 	}
+
+	ocrDbRelease(tile);
+	ocrEventSatisfy(p->evt, tile);
     return NULL_GUID;
 }
 
@@ -473,7 +501,7 @@ ocrGuid_t initEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[]) {
 
 	ocrGuid_t fill_template;
 	ocrEdtTemplateCreate(&fill_template, fillStringEdt,
-			     sizeof(LCS_fill_params)/sizeof(u64), 1);
+			     sizeof(LCS_fill_params)/sizeof(u64), 0);
 
 	LCS_fill_params fp;
 	fp.base = p->base;
@@ -482,29 +510,22 @@ ocrGuid_t initEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[]) {
 	{
 		fp.len = (i == 0) ? p->base + 1 : p->base;
 
-		ocrGuid_t tile, fillEdt;
-		int *unused;
+		ocrGuid_t fillEdt;
 		ocrHint_t fillHNT;
 
-		// NO_ACQUIRE: the creating task never touches the block, so it is
-		// born at its labeled home instead of on the creating rank.
-		ocrGuidFromIndex(&tile, p->t_labels, i);
-		ocrDbCreate(&tile, (void**) &unused, sizeof(int) * fp.len,
-			    GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE, NULL_HINT, NO_ALLOC);
+		// A tile's event exists before the task that creates the tile and
+		// satisfies the event.
+		fp.evt = createTileEvent(p->t_labels, i);
 		fp.tile = i;
 		ocrEdtCreate(&fillEdt, fill_template, EDT_PARAM_DEF, (u64*) &fp,
 			     EDT_PARAM_DEF, NULL, EDT_PROP_NONE,
 			     tileHint(&fillHNT, i), NULL);
-		ocrAddDependence( tile, fillEdt, 0, DB_MODE_RW );
 
-		ocrGuidFromIndex(&tile, p->s_labels, i);
-		ocrDbCreate(&tile, (void**) &unused, sizeof(int) * fp.len,
-			    GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE, NULL_HINT, NO_ALLOC);
+		fp.evt = createTileEvent(p->s_labels, i);
 		fp.tile = num_labels + i;
 		ocrEdtCreate(&fillEdt, fill_template, EDT_PARAM_DEF, (u64*) &fp,
 			     EDT_PARAM_DEF, NULL, EDT_PROP_NONE,
 			     tileHint(&fillHNT, i), NULL);
-		ocrAddDependence( tile, fillEdt, 0, DB_MODE_RW );
 	}
 
     return NULL_GUID;
@@ -576,13 +597,13 @@ ocrGuid_t mainEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[] )
         lcs_score[N + j] = j;
     }
 
-	// One labeled tile per base case, so a leaf's string reads are a whole
-	// tile.  The tiles are created and filled by their own tasks below.
+	// One tile per base case, so a leaf's string reads are a whole tile.
+	// Each is created and filled by its own task and named by its event.
 	s64 num_labels = N / base;
 
 	ocrGuid_t s_labels, t_labels;
-	ocrGuidRangeCreate(&s_labels, num_labels, GUID_USER_DB);
-    ocrGuidRangeCreate(&t_labels, num_labels, GUID_USER_DB);
+	ocrGuidRangeCreate(&s_labels, num_labels, GUID_USER_EVENT_STICKY);
+    ocrGuidRangeCreate(&t_labels, num_labels, GUID_USER_EVENT_STICKY);
 
 	LCS_init_params ip;
 	ip.N = N;

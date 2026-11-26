@@ -10,12 +10,12 @@
  *     tile's rightmost column, the north tile's bottom row, the northwest
  *     corner cell), so those strips are what travels: each leaf emits an
  *     rc/br/corner block and hands each to its single consumer through a
- *     labeled STICKY event.  Every event has exactly one creator, a task
- *     that precedes the strip's producer and the task that registers its
- *     consumer in the dependence order (see createLeaf), and is destroyed by
- *     its single consumer, so a label lives exactly one generation.  Full
- *     score tiles are never materialized: the leaf computes with two rolling
- *     rows.
+ *     labeled STICKY event.  Every strip event has exactly one creator, a
+ *     task that precedes the strip's producer and the task that registers
+ *     its consumer in the dependence order (see createLeaf), and is
+ *     destroyed by its single consumer, so a label lives exactly one
+ *     generation.  Full score tiles are never materialized: the leaf
+ *     computes with two rolling rows.
  *   - Each leaf is created by its north neighbour (row 1 by a seeding task)
  *     and becomes runnable exactly when its three input strips exist —
  *     anti-diagonal wavefront parallelism of width up to N/base, not the
@@ -67,10 +67,10 @@ static u64 bandOf(u64 row, u64 rows)
     return (band < nranks) ? band : nranks - 1;
 }
 
-/* Labeled-range index re-encoding: the runtimes home a labeled range's
- * members round-robin by index, so encoding the band as the low residue
- * steers each member onto its band's rank while distinct indices stay
- * distinct.  Identity when the placement layer is off. */
+/* Labeled-range index re-encoding: on a runtime that homes a labeled
+ * range's members round-robin by index, encoding the band as the low
+ * residue steers each member onto its band's rank while distinct indices
+ * stay distinct.  Identity when the placement layer is off. */
 static u64 bandIdx(u64 idx, u64 row, u64 rows)
 {
     u64 nranks;
@@ -106,6 +106,21 @@ static ocrGuid_t stripName(ocrGuid_t range, u64 bi, u64 bj, u64 L)
     return g;
 }
 
+/* Member idx of a labeled sticky-event range, created exactly once. */
+static ocrGuid_t createTileEvent(ocrGuid_t range, u64 idx)
+{
+    ocrGuid_t g;
+    ocrGuidFromIndex(&g, range, idx);
+    u8 rc = ocrEventCreate(&g, OCR_EVENT_STICKY_T,
+                           GUID_PROP_IS_LABELED | EVT_PROP_TAKES_ARG);
+    if (rc != 0) {
+        ocrPrintf("event %lu of a labeled range could not be created: %u\n",
+                  (unsigned long)idx, (unsigned)rc);
+        ocrAbort(rc);
+    }
+    return g;
+}
+
 /* The event itself, created exactly once.  A reserved name is not an
  * object: a dependence may only be added to, and a strip only handed to, an
  * event that exists.  The creator is therefore a task that precedes both
@@ -114,15 +129,7 @@ static ocrGuid_t stripName(ocrGuid_t range, u64 bi, u64 bj, u64 L)
  * strip has been delivered, destroys it. */
 static ocrGuid_t createStripEvt(ocrGuid_t range, u64 bi, u64 bj, u64 L)
 {
-    ocrGuid_t g = stripName(range, bi, bj, L);
-    u8 rc = ocrEventCreate(&g, OCR_EVENT_STICKY_T,
-                           GUID_PROP_IS_LABELED | EVT_PROP_TAKES_ARG);
-    if (rc != 0) {
-        ocrPrintf("strip event (%lu,%lu) could not be created: %u\n",
-                  (unsigned long)bi, (unsigned long)bj, (unsigned)rc);
-        ocrAbort(rc);
-    }
-    return g;
+    return createTileEvent(range, tileIdx(bi, bj, L));
 }
 
 /* Emit one strip: its payload block, handed through the strip's event. */
@@ -348,16 +355,22 @@ static int lcsChar(u64 tile, u64 pos)
 }
 
 /* Same per-tile deterministic fill as the tiled original, so both programs
- * align the same strings. */
+ * align the same strings.  paramv = {length, base, seed index, the tile's
+ * event}: the task creates its tile, fills it, releases it and only then
+ * hands it to the tile's readers through the event. */
 static ocrGuid_t randInitEdt(u32 paramc, u64 *paramv, u32 depc,
                              ocrEdtDep_t depv[])
 {
     (void)paramc;
     (void)depc;
-    int *Ti = (int *)depv[0].ptr;
+    (void)depv;
     int len = (int)paramv[0];
     int base = (int)paramv[1];
     u64 tile = (u64)paramv[2];
+    ocrGuid_t db;
+    int *Ti = NULL;
+    ocrDbCreate(&db, (void **)&Ti, sizeof(int) * paramv[0], DB_PROP_NONE,
+                NULL_HINT, NO_ALLOC);
     if (len == base + 1) {
         Ti[0] = 32;
         Ti++;
@@ -365,6 +378,8 @@ static ocrGuid_t randInitEdt(u32 paramc, u64 *paramv, u32 depc,
     }
     for (int l = 0; l < len; l++)
         Ti[l] = lcsChar(tile, (u64)l);
+    ocrDbRelease(db);
+    ocrEventSatisfy((ocrGuid_t){ .guid = paramv[3] }, db);
     return NULL_GUID;
 }
 
@@ -440,52 +455,46 @@ ocrGuid_t mainEdt(u32 paramc, u64 *paramv, u32 depc, ocrEdtDep_t depv[])
      * created once here and never destroyed. */
     ocrEdtTemplateCreate(&p.leaf_tml, leafEdt,
                          sizeof(wf_params_t) / sizeof(u64), 5);
-    ocrGuidRangeCreate(&p.s_labels, L * nranks_mult, GUID_USER_DB);
-    ocrGuidRangeCreate(&p.t_labels, L, GUID_USER_DB);
+    ocrGuidRangeCreate(&p.s_labels, L * nranks_mult, GUID_USER_EVENT_STICKY);
+    ocrGuidRangeCreate(&p.t_labels, L, GUID_USER_EVENT_STICKY);
     u64 evt_range = (L + 1) * (L + 1) * nranks_mult;
     ocrGuidRangeCreate(&p.rc_labels, evt_range, GUID_USER_EVENT_STICKY);
     ocrGuidRangeCreate(&p.br_labels, evt_range, GUID_USER_EVENT_STICKY);
     ocrGuidRangeCreate(&p.co_labels, evt_range, GUID_USER_EVENT_STICKY);
 
-    /* String tiles: created idle at their homes (the creator never touches
-     * them — each is filled by its own init task through an RW dependence),
-     * S band-steered like the leaves that read it, T left round-robin (a
-     * column's readers span every band). */
-    /* The wavefront must not start before the strings exist: a leaf's RO
-     * read of a tile still being written is unordered.  Each init task gets
-     * an app-supplied COUNTED(1) completion event, and the row that seeds
-     * the wavefront waits on all 2L of them. */
+    /* String tiles: each is created and filled by its own init task and
+     * named by its event, which this task creates before that init task.
+     * S is band-steered by its init task's hint, like the leaves that read
+     * it; T is left to the no-hint policy (a column's readers span every
+     * band). */
+    /* The seeding task becomes runnable once all 2L init tasks ended: each
+     * init task gets an app-supplied COUNTED(1) completion event, and the
+     * row that seeds the wavefront waits on all 2L of them.  It orders no
+     * read: a leaf receives a tile only through the tile's event, which the
+     * init task satisfies after its release. */
     ocrGuid_t *initDone =
         (ocrGuid_t *)malloc(sizeof(ocrGuid_t) * 2 * L);
     ocrGuid_t randTml;
-    ocrEdtTemplateCreate(&randTml, randInitEdt, 3, 1);
+    ocrEdtTemplateCreate(&randTml, randInitEdt, 4, 0);
+    ocrHint_t fillHint;
     for (u64 i = 0; i < L; i++) {
-        ocrGuid_t sTile, tTile;
-        void *unused;
-        ocrGuidFromIndex(&sTile, p.s_labels, bandIdx(i, i, L + 1));
-        ocrGuidFromIndex(&tTile, p.t_labels, i);
         u64 sz = (i == 0) ? base + 1 : base;
-        ocrDbCreate(&sTile, &unused, sizeof(int) * sz,
-                    GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE, NULL_HINT,
-                    NO_ALLOC);
-        ocrDbCreate(&tTile, &unused, sizeof(int) * sz,
-                    GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE, NULL_HINT,
-                    NO_ALLOC);
-        u64 sp[3] = {sz, base, L + i};
-        u64 tp[3] = {sz, base, i};
+        ocrGuid_t sEvt = createTileEvent(p.s_labels, bandIdx(i, i, L + 1));
+        ocrGuid_t tEvt = createTileEvent(p.t_labels, i);
+        u64 sp[4] = {sz, base, L + i, (u64)sEvt.guid};
+        u64 tp[4] = {sz, base, i, (u64)tEvt.guid};
         ocrEventParams_t cp;
         cp.EVENT_COUNTED.nbDeps = 1;
         ocrGuid_t e;
         ocrEventCreateParams(&initDone[2 * i], OCR_EVENT_COUNTED_T,
                              EVT_PROP_NONE, &cp);
         ocrEdtCreate(&e, randTml, EDT_PARAM_DEF, sp, EDT_PARAM_DEF, NULL,
-                     EDT_PROP_OEVT_VALID, NULL_HINT, &initDone[2 * i]);
-        ocrAddDependence(sTile, e, 0, DB_MODE_RW);
+                     EDT_PROP_OEVT_VALID, bandEdtHint(&fillHint, i, L + 1),
+                     &initDone[2 * i]);
         ocrEventCreateParams(&initDone[2 * i + 1], OCR_EVENT_COUNTED_T,
                              EVT_PROP_NONE, &cp);
         ocrEdtCreate(&e, randTml, EDT_PARAM_DEF, tp, EDT_PARAM_DEF, NULL,
                      EDT_PROP_OEVT_VALID, NULL_HINT, &initDone[2 * i + 1]);
-        ocrAddDependence(tTile, e, 0, DB_MODE_RW);
     }
     ocrEdtTemplateDestroy(randTml);
 

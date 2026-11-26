@@ -37,6 +37,7 @@ typedef struct {
 
 typedef struct {
     int N, xi, xj, n; // input and base case size, top-left corner index
+    ocrGuid_t current; // the event the leaf hands its score tile through
 } LCS_base_params;
 
 /* Content-sensitive digest of a computed score tile: an FNV-1a walk over the
@@ -133,26 +134,36 @@ ocrGuid_t seqLCSEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
     S = (p->xi == 1) ? S + 1 : S;
     T = (p->xj == 1) ? T + 1 : T;
 
-    int* current = (int*)depv[2].ptr;
-    int* left = (int*)depv[3].ptr;
-    int* above = (int*)depv[4].ptr;
-    int* diag = (int*)depv[5].ptr;
+    int* left = (int*)depv[2].ptr;
+    int* above = (int*)depv[3].ptr;
+    int* diag = (int*)depv[4].ptr;
+
+    /* The leaf produces its score tile: it creates it, computes it, releases
+     * it and only then hands it to its readers through the tile's event. */
+    ocrGuid_t tile;
+    int* current;
+    ocrDbCreate(&tile, (void**)&current, sizeof(int) * (u64)p->n * (u64)p->n, DB_PROP_NONE,
+        NULL_HINT, NO_ALLOC);
 
     serial_lcs_1D(current, left, above, diag, S, T, p->N, p->xi, p->xj, p->n);
 
+    ocrDbRelease(tile);
+    ocrEventSatisfy(p->current, tile);
+
     /* A score block is read by the block to its east (as `left`), the one to
-     * its south (`above`), and the one to its south-east (`diag`).  The third
-     * depends on the first two, so a block reaching THIS point as `diag` has
-     * no reader left anywhere: the other two completed before this task could
-     * be scheduled, and nothing else ever names it.  Each block is the diag of
-     * exactly one successor, so the destroy is single-flight by construction.
+     * its south (`above`), and the one to its south-east (`diag`).  The leaf
+     * that reads it as `diag` is created only after the quadrants that hold
+     * its other two readers have finished, so both completed, and released
+     * it, before this task exists, and nothing else ever names it.  Each
+     * block is the diag of exactly one successor, so the destroy is
+     * single-flight by construction.
      *
      * The last row and last column are nobody's diag and so are never freed —
      * which is correct: the program's answer is the bottom-right cell, read at
      * shutdown, and there is no traceback that would need the interior.  What
      * this leaves resident is the wavefront frontier instead of the whole
      * matrix. */
-    ocrDbDestroy(depv[5].guid);
+    ocrDbDestroy(depv[4].guid);
 
     return NULL_GUID;
 }
@@ -193,13 +204,14 @@ static ocrHint_t * rankHint(ocrHint_t * h, u64 rank)
 }
 #endif
 
-/* Labeled-range index for a score block (row-major linear index t over the
- * block grid).  The runtimes distribute a labeled range's homes round-robin
- * by index (home = index mod nranks), so under the optimized placement the
- * index is re-encoded as band(row) + nranks*t: the low residue steers each
- * block's home onto its wavefront band's rank while distinct t stay distinct
- * (label uniqueness) -- pure index arithmetic, agreed on by every producer
- * and consumer of the range. */
+/* Labeled-range index of a score tile's event (row-major linear index t over
+ * the block grid).  Under the optimized placement the index is re-encoded as
+ * band(row) + nranks*t: on a runtime that homes a labeled range's members
+ * round-robin by index (home = index mod nranks; a runtime may instead home
+ * a whole range on the rank that reserved it), the low residue homes each
+ * tile's event on its wavefront band's rank, where the tile's producer and
+ * its readers run, while distinct t stay distinct (label uniqueness) -- pure
+ * index arithmetic, agreed on by every producer and consumer of the range. */
 static u64 scoreIdx(int t, int gridSide)
 {
 #ifdef OCR_APP_OPTIMIZED_PLACEMENT
@@ -214,11 +226,13 @@ static u64 scoreIdx(int t, int gridSide)
 #endif
 }
 
-/* Labeled-range index for an S string tile.  Row i's tile is read only by
- * the leaves of block-row i+1, whose band rank blockRowHint derives from the
- * same row value -- steering the tile's home there makes every S read
- * band-local.  Same re-encoding trick as scoreIdx: low residue = home,
- * distinct rows stay distinct. */
+/* Labeled-range index of an S string tile's event.  Row i's tile is read
+ * only by the leaves of block-row i+1, whose band rank blockRowHint derives
+ * from the same row value; the task that fills the tile, and creates it, is
+ * placed there too, so every S read is band-local, and on a runtime that
+ * homes labeled members by index the re-encoding homes the tile's event on
+ * that rank as well.  Same re-encoding trick as scoreIdx: low residue =
+ * home, distinct rows stay distinct. */
 static u64 sIdx(int row, int blockRows)
 {
 #ifdef OCR_APP_OPTIMIZED_PLACEMENT
@@ -242,8 +256,9 @@ static ocrHint_t * blockRowHint(ocrHint_t * h, int blockRow, int blockRows)
 #endif
 }
 
-/* A T string tile is read by every band, so its home stays the range's own
- * round-robin (index j); the task that fills it is placed there. */
+/* A T string tile is read by every band, so the task that fills it, and
+ * creates it, is placed round-robin by index (rank j mod nranks), where a
+ * runtime that homes labeled members by index also homes the tile's event. */
 static ocrHint_t * tileRankHint(ocrHint_t * h, int index)
 {
 #ifdef OCR_APP_OPTIMIZED_PLACEMENT
@@ -255,6 +270,25 @@ static ocrHint_t * tileRankHint(ocrHint_t * h, int index)
     return NULL_HINT;
 #endif
 }
+
+/* A tile's event, created exactly once.  A reserved name is not an object: a
+ * dependence may only be added to, and a tile only handed to, an event that
+ * exists, so its creator is a task that precedes the tile's producer and
+ * every task that registers a reader on it. */
+static ocrGuid_t createTileEvent(ocrGuid_t range, u64 idx)
+{
+    ocrGuid_t g;
+    ocrGuidFromIndex(&g, range, idx);
+    u8 rc = ocrEventCreate(&g, OCR_EVENT_STICKY_T,
+        GUID_PROP_IS_LABELED | EVT_PROP_TAKES_ARG);
+    if (rc != 0) {
+        ocrPrintf("tile event %lu could not be created: %u\n",
+            (unsigned long)idx, (unsigned)rc);
+        ocrAbort(rc);
+    }
+    return g;
+}
+
 ocrGuid_t recLCSEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
 {
 
@@ -278,9 +312,20 @@ ocrGuid_t recLCSEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
         int block_grid_size = (p->N / base + 1);
         int current_block = (block_i_end * block_grid_size + block_j_end);
 
+        /* The leaf creates its score tile and hands it on through the tile's
+         * event, which this task creates before the leaf exists: every
+         * reader of the tile is registered by a task created only after a
+         * finish scope that contains this task has closed.  mainEdt creates
+         * the last tile's event, since it registers the wrap-up on it. */
+        u64 current_idx = scoreIdx(current_block, block_grid_size);
+        if (current_block == block_grid_size * block_grid_size - 1)
+            ocrGuidFromIndex(&p1.current, p->score_matrix_labels, current_idx);
+        else
+            p1.current = createTileEvent(p->score_matrix_labels, current_idx);
+
         // Create the task template
         ocrGuid_t base_template;
-        ocrEdtTemplateCreate(&base_template, seqLCSEdt, sizeof(LCS_base_params) / sizeof(u64), 6);
+        ocrEdtTemplateCreate(&base_template, seqLCSEdt, sizeof(LCS_base_params) / sizeof(u64), 5);
 
         ocrGuid_t baseEdt, baseoutputEventGuidOnce;
         ocrEventCreate(&baseEdt, OCR_EVENT_STICKY_T, EVT_PROP_TAKES_ARG);
@@ -311,18 +356,15 @@ ocrGuid_t recLCSEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
         int above_block = ((block_i_end - 1) * block_grid_size + block_j_end);
         int diag_block = ((block_i_end - 1) * block_grid_size + block_j_end - 1);
 
-        ocrGuid_t current, left, above, diag;
-        ocrGuidFromIndex(&current, p->score_matrix_labels, scoreIdx(current_block, block_grid_size));
-        ocrAddDependence(current, baseEdt, 2, DB_MODE_RW);
-
+        ocrGuid_t left, above, diag;
         ocrGuidFromIndex(&left, p->score_matrix_labels, scoreIdx(left_block, block_grid_size));
-        ocrAddDependence(left, baseEdt, 3, DB_MODE_RO);
+        ocrAddDependence(left, baseEdt, 2, DB_MODE_RO);
 
         ocrGuidFromIndex(&above, p->score_matrix_labels, scoreIdx(above_block, block_grid_size));
-        ocrAddDependence(above, baseEdt, 4, DB_MODE_RO);
+        ocrAddDependence(above, baseEdt, 3, DB_MODE_RO);
 
         ocrGuidFromIndex(&diag, p->score_matrix_labels, scoreIdx(diag_block, block_grid_size));
-        ocrAddDependence(diag, baseEdt, 5, DB_MODE_RO);
+        ocrAddDependence(diag, baseEdt, 4, DB_MODE_RO);
 
         return NULL_GUID;
     }
@@ -480,12 +522,29 @@ static int lcsChar(u64 tile, u64 pos)
     return (int)(z % 4) + 'A';
 }
 
+/* A fill task creates its tile, fills it, releases it and only then hands it
+ * to its readers through the tile's event. */
+typedef struct {
+    u64 len, base, tile; // tile length, base case size, per-tile seed index
+    ocrGuid_t evt;
+} string_fill_param;
+
+typedef struct {
+    u64 len, start; // tile length, first boundary value
+    ocrGuid_t evt;
+} score_fill_param;
+
 ocrGuid_t randInitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
 {
-    int* Ti = (int*)depv[0].ptr;
-    int len = (int)paramv[0];
-    int base = (int)paramv[1];
-    u64 tile = (u64)paramv[2];
+    string_fill_param* p = (string_fill_param*)paramv;
+    int len = (int)p->len;
+    int base = (int)p->base;
+    u64 tile = p->tile;
+
+    ocrGuid_t db;
+    int* Ti;
+    ocrDbCreate(&db, (void**)&Ti, sizeof(int) * p->len, DB_PROP_NONE, NULL_HINT, NO_ALLOC);
+
     if (len == base + 1) {
         Ti[0] = 32;
         Ti++;
@@ -496,14 +555,21 @@ ocrGuid_t randInitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
     for (int l = 0; l < len; l++) {
         Ti[l] = lcsChar(tile, (u64)l);
     }
+
+    ocrDbRelease(db);
+    ocrEventSatisfy(p->evt, db);
     return NULL_GUID;
 }
 
 ocrGuid_t scoreInitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
 {
-    int* score = (int*)depv[0].ptr;
-    int len = (int)paramv[0];
-    int start = (int)paramv[1];
+    score_fill_param* p = (score_fill_param*)paramv;
+    int len = (int)p->len;
+    int start = (int)p->start;
+
+    ocrGuid_t db;
+    int* score;
+    ocrDbCreate(&db, (void**)&score, sizeof(int) * p->len, DB_PROP_NONE, NULL_HINT, NO_ALLOC);
 
     if (len == 1) {
         score[0] = start;
@@ -516,6 +582,9 @@ ocrGuid_t scoreInitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
             //ocrPrintf("%d ", score[l]);
         }
     }
+
+    ocrDbRelease(db);
+    ocrEventSatisfy(p->evt, db);
     return NULL_GUID;
 }
 
@@ -529,10 +598,6 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
 {
     ocrGuid_t s_labels, t_labels, score_matrix_labels;
 
-    int** S = (int**)depv[0].ptr;
-    int** T = (int**)depv[1].ptr;
-    int** lcs_score = (int**)depv[2].ptr;
-
     init_param* p = (init_param*)paramv;
     s_labels = p->s_labels;
     t_labels = p->t_labels;
@@ -540,49 +605,35 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
     int base = p->base;
     int num_labels = p->num_labels;
 
-    // Create the DBs for S, T and lcs_score matrix and initialize as needed.
-    // Use DBcreate for these as well.
+    // Create the events of S, T and the boundary score tiles, and the tasks
+    // that create and fill those tiles.
 
     int grid_block_size = num_labels + 1;
     int num_blocks = (grid_block_size) * (grid_block_size);
 
-    /* Each fill task is placed on the home of the block it writes, so the
-     * init phase writes locally instead of pulling every block to whichever
-     * rank the round-robin picked. */
+    /* Each tile is created by the task that fills it, so it is born where
+     * that task is placed.  A tile's event is created before that task,
+     * which satisfies it. */
     ocrHint_t initHint;
 
     ////////////////////////Initialize T ///////////////////////
 
     //case0:
-    ocrGuid_t T_ij;
-    ocrGuidFromIndex(&T_ij, t_labels, 0);
-
     int block_size = base + 1;
-    // Create the data block with the guid
-    /* NO_ACQUIRE: the creator never touches any block it creates here --
-     * each one is filled by its own init EDT through an RW dependence -- so
-     * the home stays the sole idle owner, the create moves no payload, and
-     * a block whose home is remote is born there instead of materializing
-     * on the creating rank. */
-    ocrDbCreate(&T_ij,
-        (void**)&T[0],
-        sizeof(int) * (block_size),
-        GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-        NULL_HINT,
-        NO_ALLOC);
 
     //create randInitEDT
     //Now initialize it
     //Create the task
     ocrGuid_t randInitTmp;
-    ocrEdtTemplateCreate(&randInitTmp, randInitEdt, 3, 1);
+    ocrEdtTemplateCreate(&randInitTmp, randInitEdt, sizeof(string_fill_param) / sizeof(u64), 0);
 
-    // string_param[2] is a per-tile seed index so each tile is filled
+    // string_param.tile is a per-tile seed index so each tile is filled
     // deterministically regardless of the concurrent init EDTs' run order.
-    u64 string_param[3];
-    string_param[0] = block_size;
-    string_param[1] = base;
-    string_param[2] = 0;            // T tile 0
+    string_fill_param string_param;
+    string_param.len = block_size;
+    string_param.base = base;
+    string_param.tile = 0;            // T tile 0
+    string_param.evt = createTileEvent(t_labels, 0);
 
     ocrGuid_t randInitTEdt;
     ocrEdtCreate(&randInitTEdt,
@@ -594,29 +645,18 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
         EDT_PROP_NONE,
         tileRankHint(&initHint, 0),
         NULL);
-    ocrAddDependence(T_ij, randInitTEdt, 0, DB_MODE_RW);
 
     //case2: block size = base;
     block_size = base;
 
     for (int j = 1; j < num_labels; j++) {
-        ocrGuid_t T_ij;
-        // First get the already created guids
-        ocrGuidFromIndex(&T_ij, t_labels, j);
-
-        // Create the data block with the guid
-        ocrDbCreate(&T_ij,
-            (void**)&T[j],
-            sizeof(int) * block_size,
-            GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-            NULL_HINT,
-            NO_ALLOC);
         // Now initialize it
 
         ocrGuid_t randInitTEdt;
 
-        string_param[0] = block_size;
-        string_param[2] = j;            // T tile j
+        string_param.len = block_size;
+        string_param.tile = j;            // T tile j
+        string_param.evt = createTileEvent(t_labels, j);
 
         ocrEdtCreate(&randInitTEdt,
             randInitTmp,
@@ -627,8 +667,6 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
             EDT_PROP_NONE,
             tileRankHint(&initHint, j),
             NULL);
-
-        ocrAddDependence(T_ij, randInitTEdt, 0, DB_MODE_RW);
     }
 
     //ocrPrintf("\n S:");
@@ -636,23 +674,14 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
 
     //////////////////Initialize S/////////////////////////
 
-    // First get the already created guids
-    ocrGuid_t S_ij;
-    ocrGuidFromIndex(&S_ij, s_labels, sIdx(0, grid_block_size));
     block_size = base + 1;
-    // Create the data block with the guid and size
-    ocrDbCreate(&S_ij,
-        (void**)&S[0],
-        sizeof(int) * (block_size),
-        GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-        NULL_HINT,
-        NO_ALLOC);
     // Now initialize it
 
     ocrGuid_t randInitSEdt;
 
-    string_param[0] = block_size;
-    string_param[2] = num_labels;   // S tile 0 (seed range distinct from T)
+    string_param.len = block_size;
+    string_param.tile = num_labels;   // S tile 0 (seed range distinct from T)
+    string_param.evt = createTileEvent(s_labels, sIdx(0, grid_block_size));
 
     ocrEdtCreate(&randInitSEdt,
         randInitTmp,
@@ -664,26 +693,14 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
         blockRowHint(&initHint, 1, grid_block_size),
         NULL);
 
-    ocrAddDependence(S_ij, randInitSEdt, 0, DB_MODE_RW);
-
     block_size = base;
 
     for (int i = 1; i < num_labels; i++) {
-        ocrGuid_t S_ij;
-        // First get the already created guids
-        ocrGuidFromIndex(&S_ij, s_labels, sIdx(i, grid_block_size));
-
-        // Create the data block with the guid and size
-        ocrDbCreate(&S_ij,
-            (void**)&S[i],
-            sizeof(int) * block_size,
-            GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-            NULL_HINT,
-            NO_ALLOC);
         // Now initialize it
 
-        string_param[0] = block_size;
-        string_param[2] = num_labels + i;   // S tile i
+        string_param.len = block_size;
+        string_param.tile = num_labels + i;   // S tile i
+        string_param.evt = createTileEvent(s_labels, sIdx(i, grid_block_size));
 
         ocrGuid_t randInitSEdt;
 
@@ -696,35 +713,23 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
             EDT_PROP_NONE,
             blockRowHint(&initHint, i + 1, grid_block_size),
             NULL);
-
-        ocrAddDependence(S_ij, randInitSEdt, 0, DB_MODE_RW);
     }
 
     ////////////////////////Initialize score ///////////////////////
-    int data_block_size = (base * base);
 
     //CASE1: i=0;j=0
-    ocrGuid_t lcs_score_ij;
     block_size = 1;
-    // First get the guid
-    ocrGuidFromIndex(&lcs_score_ij, score_matrix_labels, scoreIdx(0, grid_block_size));
-    // Create the data block with the guid
-    ocrDbCreate(&lcs_score_ij,
-        (void**)&lcs_score[0],
-        sizeof(int) * 1,
-        GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-        NULL_HINT,
-        NO_ALLOC);
 
     //Create the task
     ocrGuid_t scoreInitTmp;
-    ocrEdtTemplateCreate(&scoreInitTmp, scoreInitEdt, 2, 1);
+    ocrEdtTemplateCreate(&scoreInitTmp, scoreInitEdt, sizeof(score_fill_param) / sizeof(u64), 0);
 
     ocrGuid_t scoreEdt;
 
-    u64 score_param[2];
-    score_param[0] = block_size;
-    score_param[1] = 0; //start
+    score_fill_param score_param;
+    score_param.len = block_size;
+    score_param.start = 0; //start
+    score_param.evt = createTileEvent(score_matrix_labels, scoreIdx(0, grid_block_size));
     ocrEdtCreate(&scoreEdt,
         scoreInitTmp,
         EDT_PARAM_DEF,
@@ -735,28 +740,18 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
         blockRowHint(&initHint, 0, grid_block_size),
         NULL);
 
-    ocrAddDependence(lcs_score_ij, scoreEdt, 0, DB_MODE_RW);
-
     //CASE2: i = 0, j > 0
     int i = 0, j = 0;
     block_size = base;
     int t;
     for (j = 1; j < grid_block_size; j++) {
         t = j;
-        // First get the guid
-        ocrGuidFromIndex(&lcs_score_ij, score_matrix_labels, scoreIdx(t, grid_block_size));
-        // Create the data block with the guid
-        ocrDbCreate(&lcs_score_ij,
-            (void**)&lcs_score[t],
-            sizeof(int) * block_size,
-            GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-            NULL_HINT,
-            NO_ALLOC);
 
         ocrGuid_t scoreEdt;
 
-        score_param[0] = block_size;
-        score_param[1] = (j - 1) * base + 1;
+        score_param.len = block_size;
+        score_param.start = (j - 1) * base + 1;
+        score_param.evt = createTileEvent(score_matrix_labels, scoreIdx(t, grid_block_size));
         ocrEdtCreate(&scoreEdt,
             scoreInitTmp,
             EDT_PARAM_DEF,
@@ -766,8 +761,6 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
             EDT_PROP_NONE,
             blockRowHint(&initHint, 0, grid_block_size),
             NULL);
-
-        ocrAddDependence(lcs_score_ij, scoreEdt, 0, DB_MODE_RW);
     }
 
     //CASE3: j-0, i>1
@@ -775,18 +768,12 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
 
     for (i = 1; i < grid_block_size; i++) {
         t = i * grid_block_size;
-        ocrGuidFromIndex(&lcs_score_ij, score_matrix_labels, scoreIdx(t, grid_block_size));
-        ocrDbCreate(&lcs_score_ij,
-            (void**)&lcs_score[t],
-            sizeof(int) * base,
-            GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-            NULL_HINT,
-            NO_ALLOC);
 
         ocrGuid_t scoreEdt;
 
-        score_param[0] = block_size;
-        score_param[1] = (i - 1) * base + 1;
+        score_param.len = block_size;
+        score_param.start = (i - 1) * base + 1;
+        score_param.evt = createTileEvent(score_matrix_labels, scoreIdx(t, grid_block_size));
         ocrEdtCreate(&scoreEdt,
             scoreInitTmp,
             EDT_PARAM_DEF,
@@ -796,29 +783,9 @@ ocrGuid_t InitEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv[])
             EDT_PROP_NONE,
             blockRowHint(&initHint, i, grid_block_size),
             NULL);
-
-        ocrAddDependence(lcs_score_ij, scoreEdt, 0, DB_MODE_RW);
     }
 
-    //CASE4: i>0, j>0
-    for (int i = 1; i < grid_block_size; i++) {
-        for (int j = 1; j < grid_block_size; j++) {
-            int t = (i * grid_block_size + j);
-
-            ocrGuid_t lcs_score_ij;
-            // First get the guid
-            ocrGuidFromIndex(&lcs_score_ij, score_matrix_labels, scoreIdx(t, grid_block_size));
-
-            // Create the data block with the guid
-            ocrDbCreate(&lcs_score_ij,
-                (void**)&lcs_score[t],
-                sizeof(int) * data_block_size,
-                GUID_PROP_IS_LABELED | DB_PROP_NO_ACQUIRE,
-                NULL_HINT,
-                NO_ALLOC);
-        }
-        // initialize data
-    }
+    // The interior tiles are created by the leaves that compute them.
     return NULL_GUID;
 }
 
@@ -877,8 +844,8 @@ extern "C" ocrGuid_t mainEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv
         s_range *= nranks;
     }
 #endif
-    ocrGuidRangeCreate(&s_labels, s_range, GUID_USER_DB);
-    ocrGuidRangeCreate(&t_labels, num_labels, GUID_USER_DB);
+    ocrGuidRangeCreate(&s_labels, s_range, GUID_USER_EVENT_STICKY);
+    ocrGuidRangeCreate(&t_labels, num_labels, GUID_USER_EVENT_STICKY);
     u64 score_range = (u64)num_blocks;
 #ifdef OCR_APP_OPTIMIZED_PLACEMENT
     {
@@ -887,7 +854,11 @@ extern "C" ocrGuid_t mainEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv
         score_range *= nranks;
     }
 #endif
-    ocrGuidRangeCreate(&score_matrix_labels, score_range, GUID_USER_DB);
+    ocrGuidRangeCreate(&score_matrix_labels, score_range, GUID_USER_EVENT_STICKY);
+    /* Created before any task exists: this task registers the wrap-up on
+     * it, and the leaf of the last tile satisfies it. */
+    ocrGuid_t lastScoreEvt = createTileEvent(score_matrix_labels,
+        scoreIdx(num_blocks - 1, grid_block_size));
 
     int **S, **T;
     int** lcs_score;
@@ -1025,11 +996,8 @@ extern "C" ocrGuid_t mainEdt(u32 paramc, u64* paramv, u32 depc, ocrEdtDep_t depv
         NULL);
     ocrAddDependence(wrapupEventGuid, shutDown_taskGuid, 0, DB_MODE_NULL);
 
-    ocrGuid_t lcs_score_ij;
-    ocrGuidFromIndex(&lcs_score_ij, score_matrix_labels, scoreIdx(num_blocks - 1, grid_block_size));
-
     ocrAddDependence(outputEventGuid2, wrapup_taskGuid, 0, DB_MODE_NULL);
-    ocrAddDependence(lcs_score_ij, wrapup_taskGuid, 1, DB_MODE_RO);
+    ocrAddDependence(lastScoreEvt, wrapup_taskGuid, 1, DB_MODE_RO);
 
     return NULL_GUID;
 }
