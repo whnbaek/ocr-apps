@@ -496,6 +496,8 @@ ocrGuid_t BackProj_edt(uint32_t paramc, uint64_t *paramv, uint32_t depc, ocrEdtD
     fftwf_free(ifft_result, ifft_result_dbg);
     fftwf_destroy_plan(plan_forward);
     fftwf_destroy_plan(plan_backward);
+    // A block is handed on only after its creator released it.
+    OCR_DB_RELEASE(Xup_dbg);
 #ifdef TRACE
     ocrPrintf("////// Performing backprojection over Ix[%d:%d] and Iy[%d:%d]\n",
 	      m1, m2-1, n1, n2-1);RAG_FLUSH;

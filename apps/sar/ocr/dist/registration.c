@@ -394,6 +394,8 @@ ocrGuid_t affine_async_2_edt(uint32_t paramc, uint64_t *paramv, uint32_t depc, o
 	async_2_args_ptr = bsm_malloc(&async_2_args_dbg,sizeof(struct async_2_args_t));
 	SPADtoBSM(async_2_args_ptr->Wcx,Wcx,6*sizeof(float));
 	SPADtoBSM(async_2_args_ptr->Wcy,Wcy,6*sizeof(float));
+	// A block is handed on only after its creator released it.
+	OCR_DB_RELEASE(async_2_args_dbg);
 
 	RAG_DEF_MACRO_PASS_RO(post_affine_async_2_scg,NULL,NULL,NULL,NULL,affine_params_dbg,0);
 	RAG_DEF_MACRO_PASS_RO(post_affine_async_2_scg,NULL,NULL,NULL,NULL,image_params_dbg,1);
@@ -824,6 +826,9 @@ ocrPrintf("//// create a ctrl_pt post_affine_async_1_edt\n");RAG_FLUSH;
 #ifdef TRACE_LVL_2
 ocrPrintf("//// statisy post_affine_async_1_edt\n");RAG_FLUSH;
 #endif
+	// A block is handed on only after its creator released it.
+	OCR_DB_RELEASE(A_dbg);
+	OCR_DB_RELEASE(post_affine_async_1_args_dbg);
 	RAG_DEF_MACRO_PASS_RO(post_affine_async_1_scg,NULL,NULL,NULL,NULL,post_affine_async_1_args_dbg,0);
 	RAG_DEF_MACRO_PASS_RO(post_affine_async_1_scg,NULL,NULL,NULL,NULL,affine_params_dbg,1);
 	RAG_DEF_MACRO_PASS_RO(post_affine_async_1_scg,NULL,NULL,NULL,NULL,image_params_dbg,2);
@@ -844,6 +849,8 @@ ocrPrintf("//// create an edt for affine_async_1 m=%d n=%d\n",m,n);RAG_FLUSH;
 			async_1_args_ptr = bsm_malloc(&async_1_args_dbg,sizeof(struct async_1_args_t));
 			async_1_args_ptr->ctrl_pt = ctrl_pt;
 			async_1_args_ptr->Nc_alloc         = Nc_alloc;
+			// A block is handed on only after its creator released it.
+			OCR_DB_RELEASE(async_1_args_dbg);
 
 			/* The stripes this point's two windows fall in.  The task is
 			   placed on the stripe that holds it, so the piece it reads is
@@ -905,7 +912,6 @@ RAG_DEF_MACRO_PASS_RO(affine_async_1_scg,NULL,NULL,NULL,NULL,st_ref->g[_rs0+_k],
 RAG_DEF_MACRO_GUID_ONLY(affine_async_1_scg,st_ref_dbg,CTRLPT_STRIPE_SLOT0+2+_k);
 				}
 			}
-			OCR_DB_RELEASE(async_1_args_dbg);
 		} // for n
 	} // for m
 

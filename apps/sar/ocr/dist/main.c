@@ -613,6 +613,20 @@ ocrPrintf("// Create the image generation tokens\n");RAG_FLUSH;
 	}
 	SPADtoBSM(file_args_ptr    , &file_args_lcl, sizeof(struct file_args_t));
 
+	// A block is handed on only after its creator released it.
+	retval = ocrDbRelease(cfar_params_dbg); assert(retval==0);
+	retval = ocrDbRelease(radar_params_dbg); assert(retval==0);
+	retval = ocrDbRelease(image_params_dbg); assert(retval==0);
+	retval = ocrDbRelease(affine_params_dbg); assert(retval==0);
+	retval = ocrDbRelease(image_params_xr_dbg); assert(retval==0);
+	retval = ocrDbRelease(image_params_yr_dbg); assert(retval==0);
+	retval = ocrDbRelease(X_dbg); assert(retval==0);
+	retval = ocrDbRelease(Pt_dbg); assert(retval==0);
+	retval = ocrDbRelease(Tp_dbg); assert(retval==0);
+	retval = ocrDbRelease(curImage_dbg); assert(retval==0);
+	retval = ocrDbRelease(refImage_dbg); assert(retval==0);
+	retval = ocrDbRelease(file_args_dbg); assert(retval==0);
+
 //////////////////////////////////////////////////////////////////////////
 //   Create all the first level edts                                    //
 //////////////////////////////////////////////////////////////////////////

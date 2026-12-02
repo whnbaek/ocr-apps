@@ -271,6 +271,8 @@ ocrPrintf("//// Mwins == %d and Nwins == %d, Ncfar == %d, Ncor == %d\n",Mwins,Nw
 	ocrGuid_t Nd_dbg;
 	int *Nd_ptr = bsm_malloc(&Nd_dbg,sizeof(int));
 	*Nd_ptr = 0;
+	// A block is handed on only after its creator released it.
+	OCR_DB_RELEASE(Nd_dbg);
 #ifdef RAG_NEW_BLK_SIZE
 	int CFAR_ASYNC_BLOCK_SIZE_M = image_params->blk_tile;
 	int CFAR_ASYNC_BLOCK_SIZE_N = image_params->blk_tile;
